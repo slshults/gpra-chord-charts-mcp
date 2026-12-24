@@ -54,7 +54,10 @@ const load = (): Promise<Renderer> => {
 
     const mod = (await import('svguitar')) as unknown as Pick<Renderer, 'SVGuitarChord'>;
     return { SVGuitarChord: mod.SVGuitarChord, window };
-  })();
+  })().catch((error: unknown) => {
+    renderer = null; // let the next chart try again
+    throw error;
+  });
   return renderer;
 };
 
@@ -110,13 +113,45 @@ const remember = (id: number, png: Buffer): void => {
   cache.set(id, png);
 };
 
+/** Renders run one at a time, with a turn of the event loop before each, so
+ *  other requests get served and finished renders get freed in between. */
+let queue: Promise<unknown> = Promise.resolve();
+let waiting = 0;
+
+/** About a second of work. Past this, callers get null and fall back to text. */
+const MAX_WAITING_RENDERS = 50;
+
+const nextTurn = () => new Promise<void>((resolve) => setImmediate(resolve));
+
 /**
- * A PNG of the chord chart, or null if rendering fails.
+ * A PNG of the chord chart, or null if rendering fails or too many are waiting.
  *
  * Never throws: the image is a bonus on top of the text chart, and losing the
  * whole lookup because a renderer hiccuped would be a bad trade.
  */
-export const chordPng = async (chord: Chord): Promise<Buffer | null> => {
+export const chordPng = (chord: Chord): Promise<Buffer | null> => {
+  const cached = cache.get(chord.id);
+  if (cached) return Promise.resolve(cached);
+
+  if (waiting >= MAX_WAITING_RENDERS) return Promise.resolve(null);
+
+  waiting += 1;
+  const result = queue
+    .then(nextTurn)
+    .then(() => render(chord))
+    .catch((error: unknown) => {
+      console.error(`Chord image render failed for ${chord.name} (#${chord.id}):`, error);
+      return null;
+    })
+    .finally(() => {
+      waiting -= 1;
+    });
+  queue = result;
+  return result;
+};
+
+const render = async (chord: Chord): Promise<Buffer | null> => {
+  // An earlier render in the queue may have been for the same chord.
   const cached = cache.get(chord.id);
   if (cached) return cached;
 
