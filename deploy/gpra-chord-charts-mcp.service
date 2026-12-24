@@ -25,6 +25,9 @@ KillMode=mixed
 # ever can't. Default is 90s, which would stall every deploy on one stuck socket.
 TimeoutStopSec=15
 
+# Normal use stays well under this; systemd restarts the service if it's exceeded.
+MemoryMax=512M
+
 # Sandbox. The process only reads a bundled JSON file and makes outbound HTTPS,
 # so it needs no write access anywhere. `ubuntu` is a sudoer, which is why
 # NoNewPrivileges matters here.

@@ -19,8 +19,13 @@ import { probedResourceUris, probeLogLine } from './probe.js';
 const app = express();
 app.disable('x-powered-by');
 // A chord name is a few dozen bytes. A larger ceiling only ever benefits
-// someone trying to make the parser do work.
-app.use(express.json({ limit: '256kb' }));
+// someone trying to make the parser do work. Every body is read here, whatever
+// its content type; the transport still checks the header itself.
+app.use(express.json({ limit: '32kb', type: () => true }));
+
+/** Current MCP clients send one message per request (the spec dropped batching
+ *  in 2025-06-18). Older ones may still send a few together. */
+const MAX_BATCH_MESSAGES = 10;
 
 app.get('/health', (_req, res) => {
   res.json({
@@ -55,7 +60,11 @@ app.get('/chart/:file', async (req, res) => {
 
   const png = await chordPng(chord);
   if (!png) {
-    res.status(500).json({ error: 'Failed to render chord chart' });
+    res
+      .status(503)
+      .set('Retry-After', '5')
+      .set('Cache-Control', 'no-store')
+      .json({ error: 'This chart image is not available right now' });
     return;
   }
 
@@ -70,11 +79,33 @@ app.get('/chart/:file', async (req, res) => {
 });
 
 app.post('/mcp', async (req, res) => {
+  // Given no parsed body, the transport would read the request itself.
+  if (req.body === undefined) {
+    res.status(400).json({
+      jsonrpc: '2.0',
+      error: { code: -32700, message: 'Parse error.' },
+      id: null,
+    });
+    return;
+  }
+
   // nginx overwrites X-Real-IP with the connecting address, and the app only
   // listens on loopback, so a client can't supply its own.
   const ip = req.get('x-real-ip') ?? req.socket.remoteAddress ?? 'unknown';
   for (const uri of probedResourceUris(req.body)) {
     console.warn(probeLogLine(ip, uri));
+  }
+
+  if (Array.isArray(req.body) && req.body.length > MAX_BATCH_MESSAGES) {
+    res.status(400).json({
+      jsonrpc: '2.0',
+      error: {
+        code: -32600,
+        message: `Invalid Request: a batch can hold at most ${MAX_BATCH_MESSAGES} messages.`,
+      },
+      id: null,
+    });
+    return;
   }
 
   const server = createServer();
